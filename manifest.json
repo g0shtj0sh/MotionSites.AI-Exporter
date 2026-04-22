@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "MotionSites — Export complet",
+  "version": "1.2.0",
+  "description": "Un fichier .txt : tous les prompts MotionSites + URLs des backgrounds. Accès premium = session Unlimited sur le site.",
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Exporter MotionSites (prompts + backgrounds)"
+  },
+  "host_permissions": [
+    "https://motionsites.ai/*",
+    "https://www.motionsites.ai/*",
+    "https://*.supabase.co/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://motionsites.ai/*",
+        "https://www.motionsites.ai/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
