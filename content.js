@@ -10,6 +10,30 @@ const SUPABASE_RE =
 const CARD_RE =
   /id:"([^"]+)",title:"([^"]*)",image:[a-zA-Z0-9_$]+,poster:[a-zA-Z0-9_$]+,category:"([^"]*)"/g;
 
+/** Requêtes HTTP/2 multiplexées : 32 tâches en vol maximise le débit sans saturer la mémoire. */
+const EXPORT_CONCURRENCY = 32;
+
+/**
+ * Exécite mapper sur chaque élément avec au plus `limit` appels en parallèle ; l’ordre du tableau résultat suit `items`.
+ */
+async function mapWithConcurrency(items, limit, mapper) {
+  if (items.length === 0) return [];
+  const results = new Array(items.length);
+  let next = 0;
+
+  async function worker() {
+    for (;;) {
+      const i = next++;
+      if (i >= items.length) return;
+      results[i] = await mapper(items[i], i);
+    }
+  }
+
+  const n = Math.min(limit, items.length);
+  await Promise.all(Array.from({ length: n }, () => worker()));
+  return results;
+}
+
 function projectRefFromSupabaseUrl(url) {
   try {
     const host = new URL(url).hostname;
@@ -137,10 +161,6 @@ async function fetchPromptText(supabaseUrl, anonKey, accessToken, promptId) {
   return { ok: false, code: code || "empty", text: null };
 }
 
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
 function buildTxtFile(sections) {
   const parts = [];
   for (const s of sections) {
@@ -169,17 +189,11 @@ function downloadTxt(filename, text) {
 }
 
 async function collectPromptSections(supabaseUrl, anonKey, accessToken, items) {
-  const sections = [];
-  let withText = 0;
-  const delayMs = 120;
-
-  for (let i = 0; i < items.length; i++) {
-    const it = items[i];
+  const raw = await mapWithConcurrency(items, EXPORT_CONCURRENCY, async (it) => {
     const r = await fetchPromptText(supabaseUrl, anonKey, accessToken, it.id);
     let body;
     if (r.ok && r.text) {
       body = r.text;
-      withText++;
     } else if (r.code === "access_denied") {
       body =
         "[Non disponible : accès refusé — connectez-vous avec un compte ayant l’accès illimité (Unlimited), comme pour le bouton Copier.]";
@@ -188,38 +202,38 @@ async function collectPromptSections(supabaseUrl, anonKey, accessToken, items) {
     } else {
       body = `[Échec de la récupération : ${r.code || "erreur inconnue"}]`;
     }
-    sections.push({
+    return {
       title: it.title,
       category: it.category,
       body,
-    });
-    if (i < items.length - 1) await sleep(delayMs);
-  }
+      gotText: !!(r.ok && r.text),
+    };
+  });
+  let withText = 0;
+  const sections = raw.map((s) => {
+    if (s.gotText) withText++;
+    const { gotText: _g, ...rest } = s;
+    return rest;
+  });
   return { sections, withText };
 }
 
-async function collectBackgroundLines(supabaseUrl, anonKey, accessToken) {
-  const rows = await fetchMotionVideos(supabaseUrl, anonKey, accessToken);
-  const lines = [];
-  let withUrl = 0;
-  const delayMs = 120;
-
-  for (let i = 0; i < rows.length; i++) {
-    const row = rows[i];
+async function collectBackgroundLinesFromRows(supabaseUrl, anonKey, accessToken, rows) {
+  const raw = await mapWithConcurrency(rows, EXPORT_CONCURRENCY, async (row) => {
     const r = await fetchBackgroundVideoUrl(supabaseUrl, anonKey, accessToken, row.id);
     let line;
     if (r.ok && r.url) {
       line = r.url;
-      withUrl++;
     } else if (r.code === "access_denied" || r.code === "http_403") {
       line =
         "[URL indisponible — compte Unlimited requis, comme pour le bouton « Copy URL » sur le site.]";
     } else {
       line = `[URL non récupérée — ${r.code || "erreur inconnue"}]`;
     }
-    lines.push(line);
-    if (i < rows.length - 1) await sleep(delayMs);
-  }
+    return { line, gotUrl: !!(r.ok && r.url) };
+  });
+  const lines = raw.map((x) => x.line);
+  const withUrl = raw.reduce((n, x) => n + (x.gotUrl ? 1 : 0), 0);
   return { rows, lines, withUrl };
 }
 
@@ -273,22 +287,38 @@ async function runExportAll() {
   const { supabaseUrl, anonKey, items } = parseBundle(bundleText);
   const accessToken = readAccessToken(supabaseUrl);
 
-  const { sections, withText } = await collectPromptSections(
-    supabaseUrl,
-    anonKey,
-    accessToken,
-    items
+  const promptsPromise = collectPromptSections(supabaseUrl, anonKey, accessToken, items);
+  const videosPromise = fetchMotionVideos(supabaseUrl, anonKey, accessToken).then(
+    (rows) => ({ ok: true, rows }),
+    (err) => ({
+      ok: false,
+      message: err instanceof Error ? err.message : String(err),
+    })
   );
+
+  const [{ sections, withText }, videosOutcome] = await Promise.all([
+    promptsPromise,
+    videosPromise,
+  ]);
 
   let bgRows = [];
   let bgLines = [];
   let withUrl = 0;
   let bgError = null;
   try {
-    const bg = await collectBackgroundLines(supabaseUrl, anonKey, accessToken);
-    bgRows = bg.rows;
-    bgLines = bg.lines;
-    withUrl = bg.withUrl;
+    if (!videosOutcome.ok) {
+      bgError = videosOutcome.message;
+    } else {
+      const bg = await collectBackgroundLinesFromRows(
+        supabaseUrl,
+        anonKey,
+        accessToken,
+        videosOutcome.rows
+      );
+      bgRows = bg.rows;
+      bgLines = bg.lines;
+      withUrl = bg.withUrl;
+    }
   } catch (e) {
     bgError = e instanceof Error ? e.message : String(e);
   }
